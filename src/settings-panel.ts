@@ -1,7 +1,7 @@
 import { dbDelete, dbGet, dbKeys, dbSet } from './db';
 import { download, h, pickFile, toast } from './dom';
 import { app, on, replaceSettings, setSetting } from './project';
-import { contrast, DEFAULTS, type Field, FONTS, GROUPS, type Group, resolve, sanitize, type Settings, THEMES } from './settings';
+import { BASICS, contrast, DEFAULTS, type Field, FIELDS, FONTS, GROUPS, type Group, resolve, sanitize, type Settings, THEMES } from './settings';
 
 const LOOKS = 'voiceover-prompter-looks';
 type Looks = Record<string, Settings>;
@@ -48,8 +48,16 @@ async function computerFonts() {
   } catch { toast('Font access was not allowed. You can upload a font file instead.', 'error'); }
 }
 
-function control(f: Field): HTMLElement {
-  const id = 's-' + f.key;
+/** One setting as a labelled list, for use inside a dialog. */
+export function settingSelect(key: string) {
+  const f = FIELDS.find((x) => x.key === key)!;
+  const s = h('select', { onchange: () => setSetting(key, s.value) }, ...('options' in f ? f.options : []).map(([value, t]) => h('option', { value }, t)));
+  s.value = String(app.settings[key]);
+  return h('label', { className: 'row' }, h('span', { className: 'lab' }, f.label), s);
+}
+
+function control(f: Field, prefix = 's-'): HTMLElement {
+  const id = prefix + f.key;
   const hint = f.hint ? h('small', {}, f.hint) : null;
   let input: HTMLElement;
   let sync: () => void;
@@ -113,13 +121,14 @@ function control(f: Field): HTMLElement {
 const PLACES: [string, Settings][] = [
   ['Near camera', { capX: 50, capY: 0 }], ['Middle', { capX: 50, capY: 50 }], ['Bottom', { capX: 50, capY: 96 }],
 ];
+const places = () => h('div', { className: 'row' }, ...PLACES.map(([l, v]) => h('button', { onclick: () => replaceSettings({ ...app.settings, ...v }) }, l)));
 const CHECKS: Record<string, [string, string, string][]> = {
   'Caption text': [['capColor', 'capBg', 'Caption text on its background']],
   'Reading cues': [['capDone', 'capBg', 'Words already due on the caption background']],
   Interface: [['text', 'surface', 'Text on panels'], ['text', 'bg', 'Text on the background'], ['muted', 'surface', 'Secondary text on panels'], ['onAccent', 'accent', 'Text on accent']],
 };
 
-function group(g: Group, open: boolean) {
+function group(g: Group) {
   const note = h('p', { className: 'fast' });
   const check = () => {
     const r = resolve(app.settings);
@@ -132,12 +141,12 @@ function group(g: Group, open: boolean) {
     const colors = g.fields.some((f) => f.type === 'color') && app.settings.theme === 'custom';
     replaceSettings({ ...(colors ? keep : app.settings), ...Object.fromEntries(g.fields.map((f) => [f.key, DEFAULTS[f.key]])) });
   };
-  return h('details', { open }, h('summary', {}, g.title),
-    g.title.startsWith('Caption box') ? h('div', { className: 'row' }, ...PLACES.map(([l, v]) => h('button', { onclick: () => replaceSettings({ ...app.settings, ...v }) }, l))) : null,
-    ...g.fields.map(control), note, h('button', { onclick: reset }, 'Reset this group'));
+  return h('details', {}, h('summary', {}, g.title),
+    g.title.startsWith('Caption box') ? places() : null,
+    ...g.fields.map((f) => control(f)), note, h('button', { onclick: reset }, 'Reset this group'));
 }
 
-export function settingsPanel() {
+export function settingsPanel(close: () => void) {
   const themes = h('div', { className: 'themes', role: 'group', 'aria-label': 'Colour theme' });
   const mine = h('div', { className: 'row' });
   const renderThemes = () => {
@@ -155,10 +164,13 @@ export function settingsPanel() {
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => replaceSettings({ ...app.settings }));
   renderThemes(); renderLooks();
   return h('section', { className: 'panel-body settings', 'aria-label': 'Settings' },
+    h('div', { className: 'row' }, h('h2', {}, 'Settings'), h('span', { className: 'grow' }), h('button', { onclick: close }, 'Done')),
     themes,
+    ...Object.entries(BASICS).map(([view, keys]) => h('div', { className: 'basics', 'data-for': view }, view === 'voiceover' ? places() : null, ...keys.map(([k, label]) => control({ ...FIELDS.find((f) => f.key === k)!, label }, `${view}-`)))),
+    h('details', { className: 'all' }, h('summary', {}, 'All settings'),
     h('form', { className: 'row', onsubmit: (e: Event) => { e.preventDefault(); const n = name.value.trim(); if (!n) return name.focus(); saveLooks({ ...looks(), [n]: app.settings }); name.value = ''; renderLooks(); toast(`${n} saved.`); } }, name, h('button', {}, 'Save setup')),
     mine,
-    ...GROUPS.map((g, i) => group(g, i === 0)),
+    ...GROUPS.map(group),
     h('div', { className: 'row' },
       h('button', { onclick: () => download(new Blob([JSON.stringify(app.settings, null, 2)], { type: 'application/json' }), 'prompter-settings.json') }, 'Export settings'),
       h('button', { onclick: async () => {
@@ -166,5 +178,5 @@ export function settingsPanel() {
         if (!f) return;
         try { replaceSettings(sanitize(JSON.parse(await f.text()))); toast('Settings imported.'); } catch { toast('That is not a settings file from this page.', 'error'); }
       } }, 'Import settings'),
-      h('button', { onclick: () => { const before = app.settings; replaceSettings({ ...DEFAULTS }); toast('All settings reset.', 'info', ['Undo', () => replaceSettings(before)]); } }, 'Reset everything')));
+      h('button', { onclick: () => { const before = app.settings; replaceSettings({ ...DEFAULTS }); toast('All settings reset.', 'info', ['Undo', () => replaceSettings(before)]); } }, 'Reset everything'))));
 }

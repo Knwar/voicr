@@ -1,11 +1,9 @@
+import { cameraBits, cameraTypes, feedOf, wantedFeed } from './camera';
 import { uid } from './captions';
+import { clipInfo } from './export';
 import { audio } from './player';
 import { app } from './project';
 import { median, type Take, joinChunks } from './voice';
-
-// avc3 and WebM survive the browser switching video encoders mid-recording, which ends an avc1 file early.
-// Plain MP4 comes last, for browsers that offer nothing else.
-const CAM_TYPES = ['video/mp4;codecs=avc3.640028,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm', 'video/mp4'];
 
 export function deviceError(e: unknown, what: string): string {
   const n = (e as Error)?.name;
@@ -30,7 +28,9 @@ export class Recorder {
   private camRec?: MediaRecorder;
   private camParts: Blob[] = [];
   private camClock = 0;
+  private camFps = 0;
   private camFailed = false;
+  private camTurn = 0;
   private loaded?: Promise<void>;
   onLost: (what: string) => void = () => {};
   constructor(private video: HTMLVideoElement) {}
@@ -66,14 +66,17 @@ export class Recorder {
   }
   async openCam() {
     this.closeCam();
+    const turn = this.camTurn, want = wantedFeed();
     const stream = await navigator.mediaDevices.getUserMedia({ video: {
-      deviceId: this.camId ? { exact: this.camId } : undefined, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 },
+      deviceId: this.camId ? { exact: this.camId } : undefined, width: { ideal: want.width }, height: { ideal: want.height }, frameRate: { ideal: want.fps },
     } });
+    // Closed, or opened again with other settings, while this one was still starting.
+    if (turn !== this.camTurn) return stream.getTracks().forEach((t) => t.stop());
     this.cam = stream;
     this.camId = stream.getVideoTracks()[0].getSettings().deviceId ?? this.camId;
     stream.getVideoTracks()[0].addEventListener('ended', () => { if (this.cam === stream) { this.closeCam(); this.onLost('camera'); } });
   }
-  closeCam() { this.cam?.getTracks().forEach((t) => t.stop()); this.cam = null; }
+  closeCam() { this.camTurn++; this.cam?.getTracks().forEach((t) => t.stop()); this.cam = null; }
 
   level(): number {
     if (!this.mic || !this.meter) return 0;
@@ -88,8 +91,9 @@ export class Recorder {
     if (this.cam && this.mic && typeof MediaRecorder !== 'undefined') {
       // The camera file carries the mic too, so it can be lined up in any editor.
       const stream = new MediaStream([...this.cam.getVideoTracks(), ...this.mic.getAudioTracks()]);
-      const mimeType = CAM_TYPES.find((t) => MediaRecorder.isTypeSupported(t));
-      const r = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5_000_000 });
+      const feed = feedOf(this.cam), mimeType = cameraTypes(feed).find((t) => MediaRecorder.isTypeSupported(t));
+      const r = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: cameraBits(feed, String(app.settings.camDetail)) });
+      this.camFps = feed.fps;
       r.onstart = () => { this.camClock = audio().currentTime; };
       r.ondataavailable = (e) => { if (e.data.size) this.camParts.push(e.data); };
       r.onerror = () => { this.camFailed = true; };
@@ -124,6 +128,8 @@ export class Recorder {
     if (this.camParts.length && rec) {
       take.cam = new Blob(this.camParts, { type: rec.mimeType });
       take.camStart = this.camClock + offset;
+      const saved = await clipInfo([take.cam]).catch(() => null);
+      if (saved && saved.rate < this.camFps * 0.7) take.warning = [take.warning, `The camera saved about ${Math.round(saved.rate)} frames a second instead of ${this.camFps}. More light, or a lower camera quality, can help.`].filter(Boolean).join(' ');
     }
     return take;
   }

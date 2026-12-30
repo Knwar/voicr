@@ -33,10 +33,8 @@ try {
     };
   });
   await page.goto('http://localhost:4194/'); await page.waitForSelector('body[data-ready=yes]');
-  await page.getByRole('button', { name: 'Teleprompter', exact: true }).click();
-  await page.waitForTimeout(400);
-  if (!(await page.locator('dialog[open]').count())) await page.getByRole('button', { name: 'Edit script' }).click();
-  await page.locator('dialog textarea').fill(SCRIPT); await page.getByRole('button', { name: 'Use this script' }).click();
+  await page.getByRole('link', { name: 'Teleprompter' }).click(); await page.getByRole('button', { name: 'New script' }).click();
+  await page.locator('dialog textarea').fill(SCRIPT); await page.getByRole('button', { name: 'Use this script' }).click(); await page.waitForSelector('body[data-view=teleprompter]');
   await page.keyboard.press('Space');
   const yes = page.getByRole('button', { name: 'Turn on' });
   if (await yes.waitFor({ timeout: 1000 }).then(() => true, () => false)) await yes.click();

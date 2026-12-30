@@ -72,6 +72,7 @@ export const GROUPS: Group[] = [
     range('density', 'Spacing', 100, 60, 180, 5, '%', { css: '--density', scale: 0.01 }),
     range('radius', 'Corner radius', 5, 0, 24, 1, 'px', { css: '--radius', cssUnit: 'px' }),
     range('border', 'Line thickness', 1, 0, 4, 0.5, 'px', { css: '--border-w', cssUnit: 'px' }),
+    range('cardSize', 'Project card size', 250, 150, 480, 10, 'px', { css: '--card', cssUnit: 'px' }),
     range('panelWidth', 'Side panel width', 400, 300, 720, 10, 'px', { css: '--panel-w', cssUnit: 'px' }),
     select('panelSide', 'Side panel', 'right', [['right', 'Right'], ['left', 'Left']]),
     range('timelineHeight', 'Timeline height', 96, 50, 260, 2, 'px', { css: '--timeline-h', cssUnit: 'px' }),
@@ -94,10 +95,13 @@ export const GROUPS: Group[] = [
     range('sync', 'Voice sync', 0, -500, 500, 5, ' ms', { hint: 'Moves all takes. Negative makes your voice earlier' }),
     toggle('echo', 'Echo cancellation', false), toggle('noise', 'Noise reduction', false), toggle('agc', 'Automatic mic level', false),
   ] },
-  { title: 'Webcam picture', fields: [
+  { title: 'Camera', fields: [
+    select('camRes', 'Size', '1080', [['720', '720p'], ['1080', '1080p'], ['1440', '1440p'], ['2160', '4K']], undefined, 'Up to what your camera can do'),
+    select('camFps', 'Frame rate', '30', [['24', '24 fps'], ['25', '25 fps'], ['30', '30 fps'], ['50', '50 fps'], ['60', '60 fps']]),
+    select('camDetail', 'Detail', 'high', [['small', 'Smaller files'], ['high', 'High'], ['best', 'Best, large files']]),
     toggle('camWhileRecording', 'Show my camera while recording', false),
-    select('camShape', 'Shape', 'circle', [['circle', 'Circle'], ['rounded', 'Rounded'], ['square', 'Square']]),
-    range('camSize', 'Size', 24, 8, 60, 1, '%'),
+    select('camShape', 'Corner picture shape', 'circle', [['circle', 'Circle'], ['rounded', 'Rounded'], ['square', 'Square']]),
+    range('camSize', 'Corner picture size', 24, 8, 60, 1, '%'),
     range('camX', 'Across', 97, 0, 100, 0.5, '%'), range('camY', 'Down', 95, 0, 100, 0.5, '%'),
     toggle('camMirror', 'Mirror camera', true),
     range('camBorder', 'Border', 0, 0, 3, 0.1, '%'), color('camBorderColor', 'Border colour', '--cam-border'),
@@ -131,6 +135,13 @@ export const GROUPS: Group[] = [
     key('kTap', 'Timing: start next line', 'KeyT'), key('kTapEnd', 'Timing: end this line', 'KeyY'),
   ] },
 ];
+
+/** The few settings most people want on each screen. Everything else is under All settings. */
+export const BASICS: Record<'home' | 'voiceover' | 'teleprompter', [key: string, label: string][]> = {
+  home: [['uiSize', 'Text size'], ['cardSize', 'Card size']],
+  voiceover: [['capSize', 'Caption size'], ['capWidth', 'Caption width'], ['countdown', 'Countdown']],
+  teleprompter: [['capSize', 'Text size'], ['teleWidth', 'Text width'], ['teleGuide', 'Reading line'], ['mirrorX', 'Mirror text']],
+};
 
 /** Kept with the settings, but chosen in the teleprompter bar because the list comes from the browser. */
 const HIDDEN: Field[] = [{ type: 'font', key: 'teleLang', label: 'Language', def: 'en-US' }];

@@ -1,20 +1,24 @@
 import './style.css';
 import { captionAt, formatTime, parseCaptions, splitScript, spreadLines, uid } from './captions';
-import { confirmBox, dialog, h, pickFile, toast, toastTray } from './dom';
+import { confirmBox, dialog, h, menuButton, pickFile, toast, toastTray } from './dom';
 import { type Bubble, bubbleRect } from './export';
 import { exportDialog } from './export-dialog';
+import { home } from './home';
 import { linesPanel } from './lines';
+import { CAPTION_TYPES, cannotPlay, findLength, isCaptions, isVideo, VIDEO_TYPES } from './media';
 import { audio, beep, VoicePlayer } from './player';
 import {
-  addTake, app, clearProject, currentSegments, edit, emit, loadSettings, nudge, num, on, restore, setSetting, setVideo, syncSeconds, takeMap, undo,
+  addTake, app, closeProject, edit, emit, heardSegments, type Kind, loadSettings, nudge, num, on, openProject, patchProject, setSetting, setVideo, syncSeconds, takeMap, undo, upgrade,
 } from './project';
 import { CaptionBox, type Timing, viewAt } from './prompter';
 import { deviceError, Recorder } from './recorder';
 import { cssVars } from './settings';
 import { keyLabel, loadSavedFonts, settingsPanel } from './settings-panel';
+import { paintHeard } from './takes';
 import { teleprompter } from './teleprompter';
 import { timeline } from './timeline';
-import { assignTake, slots, takeEnd } from './voice';
+import { cameraDialog, feedName, feedOf } from './camera';
+import { assignTake, camTime, hearRange, lineRange, slots, takeEnd } from './voice';
 
 loadSettings();
 
@@ -38,45 +42,54 @@ const clock = h('output', { className: 'clock' }, '00:00.000');
 const recBtn = h('button', { className: 'rec', onclick: () => toggleRecord() }, 'Record from here');
 const micSel = h('select', { 'aria-label': 'Microphone' });
 const camSel = h('select', { 'aria-label': 'Camera' });
+const camBtn = h('button', { hidden: true, title: 'Camera quality', onclick: () => { if (idle()) camPopup = cameraDialog(rec, () => { camPopup = null; }); } });
+let camPopup: { draw: () => void } | null = null;
 const meter = h('div', { className: 'meter', role: 'img', 'aria-label': 'Microphone level' }, h('i'));
-const transport = h('div', { className: 'transport' }, playBtn, recBtn, clock, h('span', { className: 'grow' }), micSel, meter, camSel);
+const transport = h('div', { className: 'transport' }, playBtn, recBtn, clock, h('span', { className: 'grow' }), micSel, meter, camSel, camBtn);
 
 const undoBtn = h('button', { onclick: () => doUndo() }, 'Undo');
 const lines = linesPanel({
   play: (c) => playRange(c.start, c.end), retake: (id) => record(id), now: () => video.currentTime,
   importCaptions: () => openCaptions(), script: () => scriptDialog(),
-  replay: () => { const c = app.captions.find((x) => x.id === app.selected); if (c) playRange(c.start, c.end); else playRange(0, app.duration); },
+  hear: (line, takes) => hear(line, takes), stop: () => { if (app.hearing) video.pause(); },
 });
-const settings = settingsPanel();
-const tabs = (['Lines', 'Settings'] as const).map((name) => h('button', { role: 'tab', onclick: () => showTab(name) }, name));
-const panel = h('aside', { className: 'panel' }, h('div', { className: 'tabs', role: 'tablist' }, ...tabs), lines, settings);
-function showTab(name: string) {
-  tabs.forEach((t) => t.setAttribute('aria-selected', String(t.textContent === name)));
-  lines.hidden = name !== 'Lines'; settings.hidden = name !== 'Settings';
+const settings = settingsPanel(() => showSettings(false));
+const panel = h('aside', { className: 'panel' }, lines, settings);
+const setBtn = h('button', { onclick: () => showSettings(!!settings.hidden) }, 'Settings');
+type View = 'home' | Kind;
+let view: View = 'home';
+/** The side panel holds the lines of a voiceover. On the other screens it only appears for the settings. */
+function showSettings(open: boolean) {
+  settings.hidden = !open; lines.hidden = open;
+  panel.hidden = !open && view !== 'voiceover';
+  setBtn.setAttribute('aria-pressed', String(open));
 }
-showTab('Lines');
 
 const teleMic = h('select', { 'aria-label': 'Microphone' });
-const tele = teleprompter({ rec, startMic: () => startMic(), micSelect: teleMic, float: () => void toggleFloat(), reading: (x) => setReading(x), close: () => showTele(false) });
-let hadMic = false;
-function showTele(open: boolean) {
-  if (open && !idle()) return;
-  if (floating) floating.close();
-  video.pause();
-  document.body.classList.toggle('tele-on', open);
-  if (open) { hadMic = !!rec.mic; showTab('Settings'); void tele.show(); return; }
-  tele.hide(); setReading(false); showTab('Lines');
-  if (!hadMic && rec.mic) { rec.closeMic(); void listDevices(); }
-}
+const tele = teleprompter({ rec, startMic: () => startMic(), micSelect: teleMic, float: () => void toggleFloat(), reading: (x) => setReading(x) });
+const start = home((id) => { location.hash = id; });
 
+const modes = (['voiceover', 'teleprompter'] as Kind[]).map((k) => h('a', { href: '#' + k }, k === 'voiceover' ? 'Voiceover' : 'Teleprompter'));
+const nameBox = h('input', { type: 'text', className: 'name', maxLength: 80, dir: 'auto', 'aria-label': 'Project name', onkeydown: (e: KeyboardEvent) => { if (e.key === 'Enter') nameBox.blur(); } });
+nameBox.onchange = () => {
+  const p = app.project!, name = nameBox.value.trim();
+  if (name) void patchProject(p.id, { name, named: true }).catch(() => toast('The new name could not be saved.', 'error'));
+  else nameBox.value = p.name;
+  status();
+};
+const more = menuButton('More', () => [
+  [app.duration ? 'Change video' : 'Open video', openVideo], [app.captions.length ? 'Replace captions' : 'Open captions', () => openCaptions()], ['Paste a script', scriptDialog],
+  [rec.cam ? 'Turn camera off' : 'Record my camera too', () => void setCam(!rec.cam)],
+  [floating ? 'Close floating captions' : 'Float captions', () => toggleFloat()], ['Reading view', () => setReading(true)],
+]);
 const banner = h('div', { className: 'banner', role: 'alert', hidden: true });
 document.querySelector('#app')!.append(
-  h('header', {}, h('h1', {}, 'Voicr'),
-    h('button', { onclick: openVideo }, 'Open video'), h('button', { onclick: () => openCaptions() }, 'Open captions'), h('button', { onclick: () => scriptDialog() }, 'Paste script'),
-    h('span', { className: 'grow' }), undoBtn, h('button', { onclick: newProject }, 'New project'),
-    h('button', { onclick: () => showTele(true) }, 'Teleprompter'), h('button', { onclick: () => toggleFloat() }, 'Float captions'), h('button', { onclick: () => setReading(true) }, 'Reading view'),
-    h('button', { className: 'primary', onclick: () => openExport() }, 'Export')),
-  banner, h('main', {}, h('div', { className: 'work' }, stage, transport, tl.el, tele.el), panel), toastTray);
+  h('header', {},
+    h('div', { className: 'at-home' }, h('h1', {}, 'Voicr'), h('nav', { className: 'modes', 'aria-label': 'Mode' }, ...modes)),
+    h('div', { className: 'in-project' }, h('button', { onclick: () => { location.hash = view; } }, h('span', { 'aria-hidden': 'true' }, '‹ '), 'Projects'), nameBox),
+    h('span', { className: 'grow' }), h('div', { className: 'in-voiceover' }, undoBtn, more), setBtn,
+    h('div', { className: 'in-voiceover' }, h('button', { className: 'primary', onclick: () => openExport() }, 'Export'))),
+  banner, h('main', {}, start.el, h('div', { className: 'work' }, stage, transport, tl.el, tele.el), panel), toastTray);
 
 // ---------- Appearance ----------
 let floating: Window | null = null;
@@ -161,7 +174,7 @@ async function toggleFloat() {
 }
 
 // ---------- Files ----------
-const baseName = () => app.videoFile?.name.replace(/\.[^.]+$/, '') || 'voiceover';
+const baseName = () => app.project!.name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'voiceover';
 let videoUrl = '';
 async function loadVideo(file: File, save = true): Promise<boolean> {
   const url = URL.createObjectURL(file);
@@ -175,24 +188,21 @@ async function loadVideo(file: File, save = true): Promise<boolean> {
   if (!(await probe(url)) || !video.videoWidth) {
     URL.revokeObjectURL(url);
     if (old) await probe(old); else { video.removeAttribute('src'); video.load(); }
-    toast(`${file.name} cannot be played by this browser. MP4 (H.264) and WebM files work best.`, 'error');
+    toast(cannotPlay(file), 'error');
     return false;
   }
-  if (video.duration === Infinity) { // browser-made recordings often leave out their length
-    await new Promise<void>((ok) => { video.addEventListener('durationchange', () => ok(), { once: true }); video.currentTime = 1e7; });
-    video.currentTime = 0;
-  }
+  await findLength(video);
   if (old) URL.revokeObjectURL(old);
   videoUrl = url;
   app.duration = video.duration;
   app.videoFile = file;
-  if (save) { await setVideo(file); void navigator.storage?.persist?.(); }
+  if (save) await setVideo(file);
   emit('video');
   return true;
 }
-async function openVideo() { const f = await pickFile('video/*,.mkv,.mov'); if (f && idle()) await loadVideo(f); }
+async function openVideo() { const f = await pickFile(VIDEO_TYPES); if (f && idle()) await loadVideo(f); }
 async function openCaptions(file?: File) {
-  const f = file ?? (await pickFile('.srt,.vtt,text/vtt'));
+  const f = file ?? (await pickFile(CAPTION_TYPES));
   if (!f || !idle()) return;
   const caps = parseCaptions(await f.text());
   if (!caps.length) return toast(`No timed captions were found in ${f.name}. Use an SRT or VTT file, or Paste script for plain text.`, 'error');
@@ -202,23 +212,17 @@ async function openCaptions(file?: File) {
 }
 /** Continuous takes still fit when captions are replaced; line retakes do not. */
 const reuse = () => app.takes.filter((t) => !t.lineId).reduce((c, t) => assignTake(t, app.captions, c), {});
-async function newProject() {
-  if (!idle()) return;
-  if ((app.takes.length || app.captions.length) && !(await confirmBox('Start a new project?', 'The current captions and recordings are deleted from this browser. Export anything you want to keep first.', 'Delete and start new'))) return;
-  video.pause(); await clearProject();
-  if (videoUrl) URL.revokeObjectURL(videoUrl);
-  videoUrl = ''; video.removeAttribute('src'); video.load();
-  emit('video'); emit('takes');
-}
 const idle = () => { if (app.mode === 'edit') return true; toast('Stop recording first.', 'error'); return false; };
 addEventListener('dragover', (e) => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
 addEventListener('drop', async (e) => {
   if (!e.dataTransfer?.files.length) return;
   e.preventDefault();
-  if (!idle()) return;
-  for (const f of [...e.dataTransfer.files]) {
-    if (/\.(srt|vtt)$/i.test(f.name)) await openCaptions(f);
-    else if (f.type.startsWith('video/') || /\.(mkv|mov|mp4|webm)$/i.test(f.name)) await loadVideo(f);
+  const files = [...e.dataTransfer.files];
+  if (view === 'home') return start.drop(files);
+  if (view !== 'voiceover' || !idle()) return;
+  for (const f of files) {
+    if (isCaptions(f)) await openCaptions(f);
+    else if (isVideo(f)) await loadVideo(f);
     else toast(`${f.name} is not a video or a caption file.`, 'error');
   }
 });
@@ -233,13 +237,32 @@ async function play() {
 function togglePlay() {
   if (app.mode === 'recording' || app.mode === 'countdown') return void finishRecording();
   if (!needVideo()) return;
-  playUntil = Infinity;
+  playUntil = Infinity; waiting = [];
   if (video.paused) void play(); else video.pause();
 }
 function playRange(a: number, b: number) {
   if (app.mode !== 'edit' || !needVideo()) return;
+  endHearing();
   video.currentTime = a; playUntil = b; void play();
 }
+let waiting: string[] = []; // takes still to be heard
+function hear(line: string, ids: string[], all = ids.length > 1) {
+  if (app.mode !== 'edit' || !needVideo()) return;
+  const take = app.takes.find((t) => t.id === ids[0]);
+  const r = take && (hearRange(app.captions, line, app.duration, take, syncSeconds()) ?? lineRange(app.captions, line, app.duration));
+  if (!r) return toast('This line starts after the video ends, so its takes cannot be played. Move it earlier first.', 'error');
+  waiting = ids.slice(1);
+  app.hearing = { line, take: take.id, all };
+  video.currentTime = r.from; playUntil = r.to;
+  emit('hearing');
+  void play();
+}
+function endHearing() {
+  waiting = [];
+  if (app.hearing) { app.hearing = null; emit('hearing'); }
+}
+const hearNext = () => { waiting = waiting.filter((id) => app.takes.some((t) => t.id === id)); if (!waiting.length || !app.hearing) return false; hear(app.hearing.line, waiting, true); return true; };
+video.addEventListener('pause', () => { if (video.paused && !(video.ended && hearNext())) endHearing(); });
 
 // ---------- Recording ----------
 let run = 0; // changes whenever a recording is started or cancelled
@@ -295,27 +318,27 @@ function cancelRecording() {
   void rec.finish();
   setMode('edit'); setReading(wasReading);
 }
-let finishing = false;
-async function finishRecording() {
+let finishing: Promise<void> | null = null;
+function finishRecording(): Promise<void> | void {
   if (app.mode === 'countdown') return cancelRecording();
-  if (app.mode !== 'recording' || finishing) return;
-  finishing = true;
-  try {
-    run++;
-    const line = recLine;
-    const take = await rec.finish(line).catch(() => null);
-    video.pause();
-    setMode('edit'); setReading(wasReading);
-    if (!take) return toast('That was too short to keep. Nothing was saved.', 'error');
-    await addTake(take, assignTake(take, app.captions, app.choices));
-    const c = line ? app.captions.find((x) => x.id === line) : app.captions.find((x) => x.end > recStart);
-    if (c) { app.selected = c.id; emit('selection'); }
-    video.currentTime = c && line ? c.start : recStart;
-    toast(take.warning ? `Take ${take.n} saved. ${take.warning}` : `Take ${take.n} saved.`, take.warning ? 'error' : 'info', ['Play it', () => playRange(c && line ? c.start : recStart, takeEnd(take))]);
-    const after = app.settings.afterRecord;
-    const complete = app.captions.length ? app.captions.every((x) => app.choices[x.id]) : takeEnd(take) >= app.duration - 0.5;
-    if (after === 'always' || (after === 'full' && !line && complete)) openExport(`Take ${take.n} saved. What would you like to export?`);
-  } finally { finishing = false; }
+  if (app.mode === 'recording') finishing ??= keepRecording().finally(() => { finishing = null; });
+  return finishing ?? undefined;
+}
+async function keepRecording() {
+  run++;
+  const line = recLine;
+  const take = await rec.finish(line).catch(() => null);
+  video.pause();
+  setMode('edit'); setReading(wasReading);
+  if (!take) return toast('That was too short to keep. Nothing was saved.', 'error');
+  await addTake(take, assignTake(take, app.captions, app.choices));
+  const c = line ? app.captions.find((x) => x.id === line) : app.captions.find((x) => x.end > recStart);
+  if (c) { app.selected = c.id; emit('selection'); }
+  video.currentTime = c && line ? c.start : recStart;
+  toast(take.warning ? `Take ${take.n} saved. ${take.warning}` : `Take ${take.n} saved.`, take.warning ? 'error' : 'info', ['Play it', () => playRange(c && line ? c.start : recStart, takeEnd(take))]);
+  const after = app.settings.afterRecord;
+  const complete = app.captions.length ? app.captions.every((x) => app.choices[x.id]) : takeEnd(take) >= app.duration - 0.5;
+  if (after === 'always' || (after === 'full' && !line && complete)) openExport(`Take ${take.n} saved. What would you like to export?`);
 }
 function stopAll() {
   if (app.mode === 'timing') endTiming();
@@ -341,28 +364,39 @@ async function listDevices() {
   };
   for (const s of [micSel, teleMic]) fill(s, 'audioinput', 'Microphone', !!rec.mic, rec.micId);
   fill(camSel, 'videoinput', 'Camera', !!rec.cam, rec.camId);
+  camSel.hidden = camBtn.hidden = !rec.cam;
+  if (rec.cam) camBtn.textContent = feedName(feedOf(rec.cam));
+  camPopup?.draw();
 }
 const secure = (what: string) => { if (navigator.mediaDevices) return true; toast(`The ${what} only works when this page is opened from https or localhost.`, 'error'); return false; };
 async function startMic() {
   if (!secure('microphone')) return false;
-  try { await rec.openMic(); return true; } catch (e) { toast(deviceError(e, 'microphone'), 'error'); return false; } finally { await listDevices(); }
+  try {
+    await rec.openMic();
+    if (!app.project) { rec.closeMic(); return false; } // the project was closed while Chrome asked for permission
+    return true;
+  } catch (e) { toast(deviceError(e, 'microphone'), 'error'); return false; } finally { await listDevices(); }
 }
 for (const s of [micSel, teleMic]) s.onchange = async () => {
   if (!idle()) return listDevices();
   if (!s.value) { rec.closeMic(); return listDevices(); }
   rec.micId = s.value === 'default' ? '' : s.value; await startMic();
 };
-camSel.onchange = async () => {
-  if (!idle()) return listDevices();
-  if (!camSel.value) rec.closeCam();
-  else if (secure('camera')) { rec.camId = camSel.value === 'default' ? '' : camSel.value; try { await rec.openCam(); } catch (e) { toast(deviceError(e, 'camera'), 'error'); } }
+async function setCam(onOff: boolean) {
+  if (idle()) {
+    if (!onOff) rec.closeCam();
+    else if (secure('camera')) try { await rec.openCam(); if (!app.project) rec.closeCam(); } catch (e) { toast(deviceError(e, 'camera'), 'error'); }
+  }
   await listDevices();
-};
+}
+camSel.onchange = () => { if (camSel.value && idle()) rec.camId = camSel.value === 'default' ? '' : camSel.value; void setCam(!!camSel.value); };
 rec.onLost = (what) => { toast(`The ${what} was disconnected.`, 'error'); if (what === 'microphone' && app.mode !== 'edit') void finishRecording(); void listDevices(); };
 navigator.mediaDevices?.addEventListener('devicechange', listDevices);
 let micOpts = '';
 const micKey = () => ['echo', 'noise', 'agc'].map((k) => app.settings[k]).join();
 micOpts = micKey();
+const camKey = () => `${app.settings.camRes} ${app.settings.camFps}`;
+let camOpts = camKey();
 
 // Shows the live camera, or the camera recording that belongs to the current moment.
 let camSrc: string | MediaStream | null = null;
@@ -371,9 +405,9 @@ function updateBubble(t: number) {
   const recording = app.mode === 'recording' || app.mode === 'countdown';
   const seg = recording ? undefined : bubbleSegs.find((s) => s.from <= t && t < s.to);
   const take = seg && bubbleTakes.get(seg.takeId);
-  const at = take?.cam ? t - take.camStart! - syncSeconds() : -1;
+  const at = camTime(take, t, syncSeconds());
   let src: string | MediaStream | null = null;
-  if (take?.cam && t <= takeEnd(take) + syncSeconds()) {
+  if (take?.cam && at !== null) {
     if (!camUrls.has(take.id)) camUrls.set(take.id, URL.createObjectURL(take.cam));
     src = camUrls.get(take.id)!;
   } else if (rec.cam && app.duration && (recording ? app.settings.camWhileRecording : video.paused)) src = rec.cam;
@@ -384,12 +418,12 @@ function updateBubble(t: number) {
     if (src instanceof MediaStream) void camView.play().catch(() => {});
   }
   bubble.hidden = !src;
-  if (typeof src === 'string' && camView.readyState >= 1 && !camView.seeking) {
-    if (Math.abs(camView.currentTime - Math.max(0, at)) > (video.paused ? 0.04 : 0.15)) camView.currentTime = Math.max(0, at);
+  if (typeof src === 'string' && at !== null && camView.readyState >= 1 && !camView.seeking) {
+    if (Math.abs(camView.currentTime - at) > (video.paused ? 0.04 : 0.15)) camView.currentTime = at;
     if (video.paused !== camView.paused) { if (video.paused) camView.pause(); else void camView.play().catch(() => {}); }
   }
 }
-let bubbleSegs = currentSegments();
+let bubbleSegs = heardSegments();
 let bubbleTakes = takeMap();
 
 // ---------- Script and timing ----------
@@ -449,6 +483,7 @@ function step(dir: number) {
   app.selected = c.id; video.currentTime = c.start; emit('selection');
 }
 function onKey(e: KeyboardEvent) {
+  if (view === 'home') return;
   if (document.querySelector('dialog[open]')) return;
   const el = e.target as HTMLElement;
   const field = /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && !['checkbox'].includes((el as HTMLInputElement).type);
@@ -484,14 +519,14 @@ function status() {
   if (!has) empty.replaceChildren(
     h('p', {}, app.captions.length || app.takes.length ? 'Open the video for this project again to carry on.' : 'Open a video, or drop one here with its SRT or VTT captions.'),
     h('button', { className: 'primary', onclick: openVideo }, 'Open video'), h('p', { className: 'muted' }, 'Files stay on this computer. Nothing is uploaded.'));
-  recBtn.textContent = app.mode === 'countdown' ? 'Cancel' : live ? 'Stop recording' : 'Record from here';
   recBtn.disabled = playBtn.disabled = !has;
   hudStop.textContent = app.mode === 'countdown' ? 'Cancel' : live ? 'Stop recording' : app.mode === 'timing' ? 'Finish timing' : 'Record';
-  document.title = live ? 'Recording: Voicr' : 'Voicr';
+  if (app.project && document.activeElement !== nameBox) nameBox.value = app.project.name;
+  document.title = live ? 'Recording: Voicr' : app.project ? `${app.project.name} | Voicr` : 'Voicr';
 }
 on((t) => {
-  if (t === 'settings') { applyLook(); if (micKey() !== micOpts) { micOpts = micKey(); if (rec.mic && app.mode === 'edit') void startMic(); } }
-  if (t === 'captions' || t === 'takes' || t === 'video' || t === 'settings') { bubbleSegs = currentSegments(); bubbleTakes = takeMap(); if (!video.paused) voice.start(); }
+  if (t === 'settings') { applyLook(); if (micKey() !== micOpts) { micOpts = micKey(); if (rec.mic && app.mode === 'edit') void startMic(); } if (camKey() !== camOpts) { camOpts = camKey(); if (rec.cam || camPopup) void setCam(true); } camPopup?.draw(); }
+  if (t === 'captions' || t === 'takes' || t === 'video' || t === 'settings' || t === 'hearing') { bubbleSegs = heardSegments(); bubbleTakes = takeMap(); if (!video.paused && !video.seeking) voice.start(); }
   if (t === 'takes') { volume(); for (const [id, url] of camUrls) if (!bubbleTakes.has(id)) { URL.revokeObjectURL(url); camUrls.delete(id); } }
   if (t === 'video') layout();
   if (t === 'save') { banner.hidden = !app.saveError; banner.textContent = app.saveError; }
@@ -505,9 +540,9 @@ function tick() {
   rec.tick();
   if (app.mode === 'recording' && t >= stopAt) void finishRecording();
   if (app.mode === 'edit' && !video.paused) {
-    if (t >= playUntil) { video.pause(); playUntil = Infinity; }
+    if (t >= playUntil) { playUntil = Infinity; if (!hearNext()) video.pause(); }
     const i = captionAt(app.captions, t);
-    if (i >= 0 && app.captions[i].id !== app.selected && !lines.contains(document.activeElement)) { app.selected = app.captions[i].id; emit('selection'); }
+    if (!app.hearing && i >= 0 && app.captions[i].id !== app.selected && !lines.contains(document.activeElement)) { app.selected = app.captions[i].id; emit('selection'); }
   }
 }
 function paint() {
@@ -518,8 +553,11 @@ function paint() {
   if (floating) floatBox.render(v);
   tele.render();
   updateBubble(t);
+  paintHeard(t);
   if (!app.reading) tl.draw();
   const c = `${formatTime(t)} / ${formatTime(app.duration)}`;
+  const record = app.mode === 'countdown' ? 'Cancel' : app.mode === 'recording' ? 'Stop recording' : t > 0.05 && t < app.duration - 0.05 ? 'Record from here' : 'Record';
+  if (recBtn.textContent !== record) recBtn.textContent = record;
   if (c !== lastClock) { clock.textContent = lastClock = c; playBtn.textContent = video.paused ? 'Play' : 'Pause'; }
   if (rec.mic) {
     peak = Math.max(rec.level(), peak * 0.93);
@@ -541,22 +579,67 @@ function loop() {
 }
 setInterval(() => { if (performance.now() - lastPaint > 200) loop(); }, 100);
 
-// ---------- Start ----------
-async function start() {
-  applyLook(); status();
-  if (navigator.locks) await new Promise<void>((ok) => {
-    void navigator.locks.request('voiceover-prompter', { ifAvailable: true }, (lock) => {
-      if (!lock) { app.canSave = false; app.saveError = 'This page is open in another tab. Work in this tab is not saved.'; }
-      ok();
-      return lock ? new Promise<void>(() => {}) : undefined;
-    });
-  });
+// ---------- Moving between screens ----------
+// The address holds the screen or the project, so Back, Forward and reload all work.
+let entered = '';
+function show(v: View) {
+  view = v;
+  document.body.dataset.view = v;
+  start.el.hidden = v !== 'home';
+  if (v === 'teleprompter') tele.show(); else tele.hide();
+  showSettings(false);
+  status(); layout();
+}
+/** Keeps whatever is in progress, then puts the open project away. */
+async function leave() {
+  if (!app.project) return;
+  if (app.mode === 'timing') endTiming(); else await finishRecording();
+  run++;
+  document.querySelectorAll('dialog').forEach((d) => d.close());
+  toastTray.replaceChildren(); // their buttons belong to the project being closed
+  floating?.close(); setReading(false); video.pause(); tele.stop();
+  rec.closeMic(); rec.closeCam();
+  await closeProject();
+  entered = '';
+  if (videoUrl) URL.revokeObjectURL(videoUrl);
+  videoUrl = ''; video.removeAttribute('src'); video.load();
+  announce();
+  await listDevices();
+}
+const announce = () => { for (const t of ['project', 'save', 'video', 'captions', 'takes'] as const) emit(t); };
+async function go() {
+  const to = location.hash.slice(1);
+  if (app.project?.id !== to) await leave();
+  if (!to || to === 'voiceover' || to === 'teleprompter') {
+    const kind = to || 'voiceover';
+    modes.forEach((a) => { if (a.hash === '#' + kind) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+    show('home');
+    return start.show(kind as Kind);
+  }
+  if (entered === to) return;
+  const found = app.project ? 'open' : await openProject(to);
+  if (found !== 'open') {
+    toast(found === 'busy' ? 'This project is already open in another tab.' : 'That project is no longer in this browser.', 'error');
+    return location.replace('#voiceover');
+  }
+  entered = to;
+  if (app.videoFile) await loadVideo(app.videoFile, false);
+  announce();
+  show(app.project!.kind);
+}
+let going = Promise.resolve();
+const route = () => (going = going.then(go).catch((e: Error) => toast(`That could not be opened. ${e.message}`, 'error')));
+addEventListener('hashchange', route);
+// Another tab may have changed the list.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && view === 'home') void start.render(); });
+
+async function begin() {
+  applyLook(); show('home');
   void loadSavedFonts().then(applyLook);
   void listDevices();
-  const saved = await restore();
-  emit('save'); emit('captions'); emit('takes');
-  if (saved) await loadVideo(saved, false);
+  await upgrade().catch(() => toast('Your earlier work is safe, but could not be turned into a project. Free up some disk space and reload.', 'error'));
+  await route();
   document.body.dataset.ready = 'yes';
 }
 loop();
-void start();
+void begin();

@@ -1,8 +1,9 @@
-import { dbGet, dbSet } from './db';
+import { parseCaptions } from './captions';
 import { confirmBox, dialog, h, pickFile, toast } from './dom';
 import { advance, type Word, words } from './follow';
 import { canListen, installPack, languages, Listener } from './listen';
-import { app, num, on, setSetting } from './project';
+import { isCaptions } from './media';
+import { app, num, on, saveScript, setSetting } from './project';
 import type { Recorder } from './recorder';
 import { FIELDS, TELE_MODES } from './settings';
 import { keyLabel } from './settings-panel';
@@ -11,9 +12,32 @@ import { keyLabel } from './settings-panel';
 const NO_PACK: [RegExp, string][] = [[/\p{Script=Gurmukhi}/gu, 'Punjabi'], [/\p{Script=Bengali}/gu, 'Bengali'], [/\p{Script=Tamil}/gu, 'Tamil'], [/\p{Script=Telugu}/gu, 'Telugu'], [/\p{Script=Gujarati}/gu, 'Gujarati'], [/\p{Script=Arabic}/gu, 'Urdu or Arabic']];
 
 interface Row { top: number; height: number; first: number; count: number }
-interface Deps { rec: Recorder; startMic: () => Promise<boolean>; micSelect: HTMLSelectElement; float: () => void; reading: (on: boolean) => void; close: () => void }
+interface Deps { rec: Recorder; startMic: () => Promise<boolean>; micSelect: HTMLSelectElement; float: () => void; reading: (on: boolean) => void }
 
-export function teleprompter({ rec, startMic, micSelect, float, reading, close }: Deps) {
+const clock = (s: number) => { const t = Math.max(0, Math.round(s)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+
+/** Used for a new script and for changing one. */
+export function scriptEditor(title: string, value: string, done: (script: string) => void) {
+  const box = h('textarea', { rows: 14, dir: 'auto', value, placeholder: 'Paste or type your script here', 'aria-label': 'Script' });
+  const info = h('p', { className: 'muted' });
+  const tell = () => { const n = words(box.value).filter((w) => !w.cue).length; info.textContent = `${n ? `${n} words, about ${clock((n / num('teleSpeed')) * 60)}. ` : ''}Put notes to yourself in [brackets] and they will be skipped.`; };
+  box.oninput = tell; tell();
+  const load = async () => {
+    const f = await pickFile('.txt,.md,text/plain,.srt,.vtt');
+    if (!f) return;
+    const t = await f.text();
+    box.value = isCaptions(f) ? parseCaptions(t).map((c) => c.text).join('\n') : t;
+    tell();
+  };
+  const d = dialog(title, [box, info, h('div', { className: 'row' }, h('button', { onclick: load }, 'Open a file'), h('span', { className: 'grow' }), h('button', { onclick: () => d.close() }, 'Cancel'),
+    h('button', { className: 'primary', onclick: () => {
+      const script = box.value.replace(/\r\n?/g, '\n').trim();
+      if (!script) { box.focus(); return toast('Paste or type some text first.', 'error'); }
+      d.close(); done(script);
+    } }, 'Use this script'))]);
+}
+
+export function teleprompter({ rec, startMic, micSelect, float, reading }: Deps) {
   let script = '';
   let list: Word[] = [];
   let spoken: string[] = [];
@@ -50,9 +74,11 @@ export function teleprompter({ rec, startMic, micSelect, float, reading, close }
   const lang = h('select', { 'aria-label': 'Language you will speak', onchange: () => { const v = lang.value; stop(); setSetting('teleLang', v); } });
   const state = h('output', { className: 'tele-state' });
   const left = h('span', { className: 'tele-left' });
-  const bar = h('div', { className: 'transport' }, go, h('button', { onclick: () => { place(0); } }, 'Back to top'), mode, lang, speedBox, micSelect, state, h('span', { className: 'grow' }), left,
-    h('button', { onclick: () => editScript() }, 'Edit script'), h('button', { onclick: float }, 'Float script'), h('button', { onclick: () => reading(!app.reading) }, 'Reading view'), h('button', { onclick: close }, 'Close teleprompter'));
-  const el = h('div', { className: 'tele', hidden: true }, h('div', { className: 'tele-stage' }, view, away), bar);
+  const extra = h('div', { className: 'transport options-bar', hidden: true }, mode, lang, micSelect, h('button', { onclick: () => reading(!app.reading) }, 'Reading view'));
+  const more = h('button', { 'aria-expanded': 'false', onclick: () => { extra.hidden = !extra.hidden; more.setAttribute('aria-expanded', String(!extra.hidden)); } }, 'Options');
+  const bar = h('div', { className: 'transport' }, go, h('button', { onclick: () => { place(0); } }, 'Back to top'), speedBox, state, h('span', { className: 'grow' }), left,
+    h('button', { onclick: () => editScript() }, 'Edit script'), h('button', { onclick: float }, 'Float script'), more);
+  const el = h('div', { className: 'tele', hidden: true }, h('div', { className: 'tele-stage' }, view, away), bar, extra);
 
   const kind = () => String(app.settings.teleMode);
   const say = (s: string) => { if (state.textContent !== s) state.textContent = miniState.textContent = s; };
@@ -92,18 +118,7 @@ export function teleprompter({ rec, startMic, micSelect, float, reading, close }
   function editScript() {
     stop();
     scroller.focus({ preventScroll: true }); // focus returns here afterwards, so the shortcuts work straight away
-    const box = h('textarea', { rows: 14, dir: 'auto', value: script, placeholder: 'Paste or type your script here', 'aria-label': 'Script' });
-    const info = h('p', { className: 'muted' });
-    const tell = () => { const n = words(box.value).filter((w) => !w.cue).length; info.textContent = `${n} words, about ${clock(n / num('teleSpeed') * 60)} at ${num('teleSpeed')} words a minute. Put notes to yourself in [brackets] and they will be skipped.`; };
-    box.oninput = tell; tell();
-    const d = dialog('Script', [box, info, h('div', { className: 'row' },
-      h('button', { onclick: async () => { const f = await pickFile('.txt,.md,text/plain'); if (f) { box.value = await f.text(); tell(); } } }, 'Open text file'),
-      app.captions.length ? h('button', { onclick: () => { box.value = app.captions.map((c) => c.text).join('\n'); tell(); } }, 'Use the captions') : null,
-      h('span', { className: 'grow' }), h('button', { onclick: () => d.close() }, 'Cancel'),
-      h('button', { className: 'primary', onclick: () => {
-        d.close(); setScript(box.value.replace(/\r\n?/g, '\n').trim());
-        if (app.canSave) dbSet('prompter', script).catch(() => toast('The script could not be saved for next time.', 'error'));
-      } }, 'Use this script'))]);
+    scriptEditor('Script', script, (v) => { setScript(v); void saveScript(v); });
   }
 
   // ---------- Moving ----------
@@ -201,7 +216,7 @@ export function teleprompter({ rec, startMic, micSelect, float, reading, close }
     let have: string[] = [];
     try { have = JSON.parse(localStorage.getItem(PACKS) ?? '[]'); } catch { /* ask again */ }
     const name = lang.selectedOptions[0]?.textContent ?? l;
-    if (!have.includes(l) && !(await confirmBox(`Follow your voice in ${name}?`, 'Chrome recognises speech on this computer, so your voice is not sent anywhere. If Chrome does not have this language yet, it downloads its own speech pack once.', 'Turn on', 'primary'))) return false;
+    if (!have.includes(l) && !(await confirmBox(`Follow your voice in ${name}?`, 'Chrome recognises speech on this computer, so your voice is not sent anywhere. If Chrome does not have this language yet, it downloads its own speech pack once. You can pick another language under Options.', 'Turn on', 'primary'))) return false;
     say(`Getting Chrome ready for ${name}`);
     const ok = await installPack(l).catch(() => false);
     if (!ok) { label(); toast(`Chrome could not get its speech pack for ${name}. Check your connection and try again.`, 'error'); return false; }
@@ -209,7 +224,6 @@ export function teleprompter({ rec, startMic, micSelect, float, reading, close }
     return true;
   }
 
-  function clock(s: number) { const t = Math.max(0, Math.round(s)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; }
   function label() {
     go.textContent = mini.textContent = count ? 'Cancel' : running ? 'Pause' : 'Start';
     go.title = `${keyLabel(String(app.settings.kPlay))} key`;
@@ -255,7 +269,10 @@ export function teleprompter({ rec, startMic, micSelect, float, reading, close }
     else if (!/^Getting/.test(state.textContent ?? '')) say(spoken.length && pos >= spoken.length ? 'End of script' : '');
   }
 
-  on((t) => { if (t === 'settings') { shape = ''; label(); } });
+  on((t) => {
+    if (t === 'settings') { shape = ''; label(); }
+    if (t === 'project') { pos = 0; setScript(app.script); }
+  });
   void languages().then((l) => {
     lang.replaceChildren(...l.map(([value, name]) => h('option', { value }, name)));
     const want = String(app.settings.teleLang);
@@ -263,15 +280,10 @@ export function teleprompter({ rec, startMic, micSelect, float, reading, close }
   });
   label();
 
-  let loaded = false;
   return {
     el, view, render, toggle, line, stop,
     get open() { return !el.hidden; },
-    async show() {
-      el.hidden = false;
-      if (!loaded) { loaded = true; setScript((await dbGet<string>('prompter').catch(() => '')) ?? ''); }
-      if (!script) editScript();
-    },
+    show() { el.hidden = false; },
     hide() { stop(); el.hidden = true; },
     floated(out: boolean) { away.hidden = !out; shape = ''; if (!out) el.querySelector('.tele-stage')!.prepend(view); },
   };

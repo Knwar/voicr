@@ -1,9 +1,10 @@
 import { type Caption, formatTime, parseTime, readingRate, uid } from './captions';
-import { confirmBox, h, toast } from './dom';
-import { app, checkpoint, edit, emit, num, on, removeTake, saveSoon } from './project';
-import { type Take, takesFor, WHOLE } from './voice';
+import { h, menuButton, toast } from './dom';
+import { app, checkpoint, edit, emit, num, on, saveSoon } from './project';
+import { type Hear, refill, shortTakes, takesDialog } from './takes';
+import { takesFor, WHOLE } from './voice';
 
-interface Actions { play: (c: Caption) => void; retake: (id: string) => void; now: () => number; importCaptions: () => void; script: () => void; replay: () => void }
+interface Actions extends Hear { play: (c: Caption) => void; retake: (id: string) => void; now: () => number; importCaptions: () => void; script: () => void }
 
 export function linesPanel(act: Actions) {
   const list = h('ol', { className: 'lines' });
@@ -17,10 +18,13 @@ export function linesPanel(act: Actions) {
       c.start += d; c.end += d;
     }));
   };
+  let shifting = false;
   const tools = h('div', { className: 'row tools' },
     h('span', {}, 'Move all by'), shift, 's', h('button', { onclick: () => move(-1) }, 'Earlier'), h('button', { onclick: () => move(1) }, 'Later'),
-    h('button', { onclick: () => addAfter(null) }, 'Add line'));
-  const el = h('section', { className: 'panel-body', 'aria-label': 'Lines' }, summary, tools, list);
+    h('span', { className: 'grow' }), h('button', { onclick: () => { shifting = false; tools.hidden = true; } }, 'Done'));
+  const more = menuButton('More', () => [['Add a line here', () => addAfter(null)], ['Move all timings', () => { shifting = true; tools.hidden = false; }]], 'More for all lines');
+  const top = h('div', { className: 'row' }, summary, h('span', { className: 'grow' }), more);
+  const el = h('section', { className: 'panel-body', 'aria-label': 'Lines' }, top, tools, list);
 
   const select = (id: string) => { if (app.selected !== id) { app.selected = id; emit('selection'); } };
 
@@ -47,16 +51,6 @@ export function linesPanel(act: Actions) {
     return i;
   }
 
-  function takeRow(t: Take, chosen: boolean, pick: (id: string | null) => void) {
-    return h('span', { className: 'take' + (chosen ? ' chosen' : '') },
-      h('button', { 'aria-pressed': String(chosen), title: t.warning ?? (chosen ? 'In use. Click to leave this line silent' : 'Use this take'), onclick: () => pick(chosen ? null : t.id) }, `Take ${t.n}${t.cam ? ' + cam' : ''}${t.warning ? ' (check)' : ''}`),
-      h('button', { className: 'plain', 'aria-label': `Delete take ${t.n}`, onclick: async () => {
-        const wide = t.lineId ? '' : ' It may also cover other lines.';
-        if (await confirmBox(`Delete take ${t.n}?`, `The recording is removed for good.${wide}`, 'Delete take')) await removeTake(t.id);
-      } }, 'Delete'));
-  }
-  const choose = (line: string, id: string | null) => { edit(() => { if (id) app.choices[line] = id; else delete app.choices[line]; }); if (id) act.replay(); };
-
   function row(c: Caption, i: number) {
     const sel = c.id === app.selected;
     const takes = takesFor(app.takes, c);
@@ -73,17 +67,21 @@ export function linesPanel(act: Actions) {
         h('span', { className: 'status' + (used ? ' has' : '') }, used ? `Take ${used.n}` : takes.length ? 'No take chosen' : 'Not recorded')),
       text, note);
     if (sel) li.append(...[
+      takes.length ? takesOf(c.id) : null,
       h('div', { className: 'row' },
-        h('button', { className: 'rec', onclick: () => act.retake(c.id) }, used ? 'Retake line' : 'Record line'),
-        h('button', { onclick: () => act.play(c) }, 'Play line')),
-      takes.length ? h('div', { className: 'row takes' }, ...takes.map((t) => takeRow(t, t === used, (id) => choose(c.id, id)))) : null,
-      h('div', { className: 'row small' },
-        h('button', { onclick: () => { const t = act.now(); if (t < c.end) edit(() => { c.start = t; }); else toast('Move the playhead before the end of this line first.', 'error'); } }, 'Start here'),
-        h('button', { onclick: () => { const t = act.now(); if (t > c.start) edit(() => { c.end = t; }); else toast('Move the playhead after the start of this line first.', 'error'); } }, 'End here'),
-        h('button', { onclick: () => split(c, text) }, 'Split'),
-        app.captions[i + 1] ? h('button', { onclick: () => { const n = app.captions[i + 1]; edit(() => { c.text += '\n' + n.text; c.end = Math.max(c.end, n.end); app.captions = app.captions.filter((x) => x !== n); }); } }, 'Join next') : null,
-        h('button', { onclick: () => addAfter(c) }, 'Add below'),
-        h('button', { onclick: () => { edit(() => { app.captions = app.captions.filter((x) => x !== c); }); toast('Line deleted. Use Undo to bring it back.'); } }, 'Delete line')),
+        h('button', { className: 'rec', onclick: () => act.retake(c.id) }, takes.length ? 'Record another take' : 'Record line'),
+        takes.length ? null : h('button', { onclick: () => act.play(c) }, 'Play line'), h('span', { className: 'grow' }),
+        menuButton('More', () => {
+          const next = app.captions[i + 1];
+          return [
+            ['Start at the playhead', () => { const t = act.now(); if (t < c.end) edit(() => { c.start = t; }); else toast('Move the playhead before the end of this line first.', 'error'); }],
+            ['End at the playhead', () => { const t = act.now(); if (t > c.start) edit(() => { c.end = t; }); else toast('Move the playhead after the start of this line first.', 'error'); }],
+            ['Split in two', () => split(c, text)],
+            next && ['Join with the next line', () => edit(() => { c.text += '\n' + next.text; c.end = Math.max(c.end, next.end); app.captions = app.captions.filter((x) => x !== next); })],
+            ['Add a line below', () => addAfter(c)],
+            ['Delete line', () => { edit(() => { app.captions = app.captions.filter((x) => x !== c); }); toast('Line deleted. Use Undo to bring it back.'); }],
+          ];
+        }, `More for line ${i + 1}`)),
     ].filter((x) => x !== null));
     return li;
   }
@@ -104,26 +102,31 @@ export function linesPanel(act: Actions) {
     });
   }
 
+  let short: { el: HTMLElement; draw: () => void } | null = null;
+  let popup: { draw: () => void } | null = null;
+  const takesOf = (line: string) => (short = shortTakes(line, act, () => { popup = takesDialog(line, act, () => { popup = null; }); })).el;
+
   function render() {
-    const top = el.scrollTop;
+    short = null;
+    const at = el.scrollTop;
     const done = app.captions.filter((c) => app.choices[c.id]).length;
-    tools.hidden = !app.captions.length;
+    top.hidden = !app.captions.length; tools.hidden = !shifting || top.hidden;
     if (app.captions.length) {
       summary.textContent = `${done} of ${app.captions.length} lines recorded`;
-      list.replaceChildren(...app.captions.map(row));
+      refill(list, app.captions.map(row));
     } else {
       summary.textContent = '';
-      const whole = app.takes.filter((t) => !t.lineId);
-      list.replaceChildren(h('li', { className: 'none' },
+      refill(list, [h('li', { className: 'none' },
         h('p', {}, 'Add captions with timings, or paste a script and time it here. You can also record without any.'),
         h('div', { className: 'row' }, h('button', { onclick: act.importCaptions }, 'Open captions'), h('button', { onclick: act.script }, 'Paste a script')),
-        whole.length ? h('div', { className: 'row takes' }, ...whole.map((t) => takeRow(t, app.choices[WHOLE] === t.id, (id) => choose(WHOLE, id)))) : null));
+        app.takes.some((t) => !t.lineId) ? takesOf(WHOLE) : null)]);
     }
-    el.scrollTop = top;
+    el.scrollTop = at;
   }
   let lastRate = app.settings.maxRate;
   on((t) => {
-    if (t === 'captions' || t === 'takes') render();
+    if (t === 'captions' || t === 'takes') { render(); popup?.draw(); }
+    else if (t === 'hearing') { short?.draw(); popup?.draw(); }
     else if (t === 'settings' && app.settings.maxRate !== lastRate) { lastRate = app.settings.maxRate; render(); }
     else if (t === 'selection') {
       const active = document.activeElement as HTMLElement | null;

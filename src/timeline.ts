@@ -1,13 +1,12 @@
 import { formatTime, readingRate } from './captions';
 import { h } from './dom';
 import { app, currentSegments, num, on, syncSeconds, takeMap } from './project';
-import { peaks, type Segment, type Take } from './voice';
+import { peaks, type Segment, slots, type Take } from './voice';
 
 export function timeline(video: HTMLVideoElement) {
   const canvas = h('canvas');
   const spacer = h('div', { className: 'tl-space' });
   const el = h('div', { className: 'timeline', role: 'slider', tabIndex: 0, 'aria-label': 'Video position', 'aria-valuemin': 0 }, canvas, spacer);
-  const cache = new WeakMap<Take, Float32Array>();
   let segs: Segment[] = [];
   let takes = new Map<string, Take>();
   let css: Record<string, string> = {};
@@ -84,20 +83,38 @@ export function timeline(video: HTMLVideoElement) {
       g.fillStyle = fast ? css.warn : sel ? css.accent : css.muted; g.fillRect(x, top, Math.min(3, w), capH);
       if (w > 24) { g.save(); g.beginPath(); g.rect(x, top, w - 4, capH); g.clip(); g.fillStyle = css.text; g.fillText(c.text.replace(/\s+/g, ' '), x + 8, top + capH / 2 + 1); g.restore(); }
     }
-    g.fillStyle = css.accent;
-    for (const s of segs) {
-      const take = takes.get(s.takeId);
-      if (!take || s.to < a || s.from > b) continue;
-      let p = cache.get(take);
-      if (!p) cache.set(take, (p = peaks(take)));
-      const start = take.start + syncSeconds();
-      const x0 = Math.max(0, Math.floor(Math.max(s.from, start) * zoom - off)), x1 = Math.min(W, Math.min(s.to, start + p.length / 100) * zoom - off);
+    const wave = (take: Take, from: number, to: number, y0: number, high: number) => {
+      const p = peaks(take), start = take.start + syncSeconds();
+      const x0 = Math.max(0, Math.floor(Math.max(from, start) * zoom - off)), x1 = Math.min(W, Math.min(to, start + p.length / 100) * zoom - off);
       for (let x = x0; x < x1; x++) {
         let v = 0;
         const k0 = Math.floor(((x + off) / zoom - start) * 100), k1 = Math.max(k0 + 1, Math.floor(((x + 1 + off) / zoom - start) * 100));
         for (let k = Math.max(0, k0); k < k1 && k < p.length; k++) v = Math.max(v, p[k]);
-        const y = Math.max(0.5, Math.sqrt(v) * amp);
-        g.fillRect(x, mid - y, 1, y * 2);
+        const y = Math.max(0.5, Math.sqrt(v) * high);
+        g.fillRect(x, y0 - y, 1, y * 2);
+      }
+    };
+    // A take being listened to is lit up. If it is not the one in use, the two share the height so they can be compared.
+    const { hearing } = app, slot = hearing && slots(app.captions, app.duration).find((s) => s.id === hearing.line);
+    const heard = hearing && takes.get(hearing.take), rival = heard && app.choices[hearing.line] !== heard.id ? heard : null;
+    if (slot && heard) { g.fillStyle = css.accent; g.globalAlpha = 0.14; g.fillRect(slot.from * zoom - off, waveTop, (slot.to - slot.from) * zoom, H - waveTop); g.globalAlpha = 1; }
+    const half = (H - waveTop) / 4, small = Math.max(3, half - 2);
+    g.fillStyle = css.accent;
+    for (const s of segs) {
+      const take = takes.get(s.takeId);
+      if (!take || s.to < a || s.from > b) continue;
+      if (!rival || !slot || s.to <= slot.from || s.from >= slot.to) { wave(take, s.from, s.to, mid, amp); continue; }
+      if (s.from < slot.from) wave(take, s.from, slot.from, mid, amp);
+      wave(take, Math.max(s.from, slot.from), Math.min(s.to, slot.to), waveTop + half, small);
+      if (s.to > slot.to) wave(take, slot.to, s.to, mid, amp);
+    }
+    if (slot && heard) {
+      const used = takes.get(app.choices[hearing.line]);
+      const label = (text: string, y: number) => { const x = Math.max(4, slot.from * zoom - off + 4), w = g.measureText(text).width; g.fillStyle = css.surface; g.fillRect(x - 2, y - size / 2 - 1, w + 4, size + 2); g.fillStyle = css.text; g.fillText(text, x, y); };
+      if (rival) { g.fillStyle = css.text; wave(rival, slot.from, slot.to, waveTop + half * 3, small); }
+      if (half * 2 > size) {
+        if (rival && used) label(`Take ${used.n}, in use`, waveTop + half);
+        label(`Take ${heard.n}`, rival ? waveTop + half * 3 : mid);
       }
     }
     g.fillStyle = app.mode === 'recording' ? css.record : css.text;

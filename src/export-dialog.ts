@@ -1,10 +1,11 @@
 import { toSrt, toVtt } from './captions';
 import { dialog, download, h } from './dom';
-import { type Bubble, exportAudio, exportCamera, exportLines, exportMp4 } from './export';
+import { type Bubble, exportAudio, exportCamera, exportFace, exportLines, exportMp4 } from './export';
 import type { Depth } from './files';
 import { app, currentSegments, num, setSetting, syncSeconds, takeMap } from './project';
-import { FIELDS } from './settings';
+import { settingSelect } from './settings-panel';
 
+const USUAL = ['video', 'voiceWav', 'srt'];
 const PICKED = 'voiceover-prompter-exports';
 const remembered = (): string[] => { try { const v = JSON.parse(localStorage.getItem(PICKED) ?? ''); if (Array.isArray(v)) return v; } catch { /* first visit */ } return ['video', 'voiceWav']; };
 
@@ -52,7 +53,9 @@ export function exportDialog(base: string, bubble: () => Bubble, title = 'Export
       { id: 'lines', label: 'One WAV per line (ZIP)', hint: 'Numbered and named after each line', ok: voice && text, files: one('-lines.zip', (o) => exportLines({ ...job(false), ...o }, app.captions, app.choices, depth())) },
     ]],
     ['Camera', [
-      { id: 'camera', label: 'Camera recordings', hint: cams.length > 1 ? `${cams.length} files, one per take` : 'MP4 with sound', ok: cams.length > 0, files: () => cams.map((t) => ({
+      { id: 'face', label: 'Full-screen camera video (MP4)', hint: 'Your face and voice in one file, as long as the main video. Black where nothing was filmed', ok: cams.length > 0,
+        files: one('-camera.mp4', (o) => exportFace({ ...job(false), ...o, mirror: !!app.settings.camMirror })) },
+      { id: 'camera', label: 'Camera recordings', hint: cams.length > 1 ? `${cams.length} separate files, one per take` : 'As recorded, with sound', ok: cams.length > 0, files: () => cams.map((t) => ({
         name: `${base}-camera-take-${t.n}-from-${Math.max(0, t.camStart!).toFixed(2)}s.mp4`, make: (o) => exportCamera(t.cam!, o) })) },
     ]],
     ['Text', [
@@ -65,7 +68,7 @@ export function exportDialog(base: string, bubble: () => Bubble, title = 'Export
   const boxes = new Map<Item, HTMLInputElement>();
   const chosen = () => [...boxes].filter(([, b]) => b.checked && !b.disabled).map(([i]) => i);
   const refresh = () => { const n = chosen().length; go.disabled = !n; go.textContent = n > 1 ? `Export ${n} selected` : 'Export selected'; };
-  const list = h('fieldset', { className: 'exports' }, ...groups.map(([name, items]) => h('div', {}, h('h3', {}, name), ...items.map((it) => {
+  const row = (it: Item) => {
     const b = h('input', { type: 'checkbox', disabled: !it.ok, checked: it.ok && before.includes(it.id), onchange: () => {
       const hidden = before.filter((id) => ![...boxes].some(([i, x]) => i.id === id && !x.disabled));
       try { localStorage.setItem(PICKED, JSON.stringify([...chosen().map((i) => i.id), ...hidden])); } catch { /* only forgets the choice */ }
@@ -73,23 +76,22 @@ export function exportDialog(base: string, bubble: () => Bubble, title = 'Export
     } });
     boxes.set(it, b);
     return h('label', { className: it.ok ? '' : 'off' }, b, h('span', {}, it.label, it.hint ? h('small', {}, it.hint) : null));
-  }))));
+  };
+  // The usual choices come first. The rest open with one click, or straight away if one was used last time.
+  const usual = h('div', { className: 'usual' }, ...groups.flatMap(([, items]) => items).filter((i) => USUAL.includes(i.id)).map(row));
+  const others = groups.map(([name, items]) => [name, items.filter((i) => !USUAL.includes(i.id))] as const);
+  const rest = h('div', { className: 'exports' }, ...others.map(([name, items]) => h('div', {}, h('h3', {}, name), ...items.map(row))));
 
   const gain = (key: string, label: string, max: number) => {
     const o = h('output', {}, num(key) + '%');
     const i = h('input', { type: 'range', min: '0', max: String(max), value: String(num(key)), oninput: () => { setSetting(key, Number(i.value)); o.textContent = i.value + '%'; } });
     return h('label', { className: 'row' }, h('span', { className: 'lab' }, label), i, o);
   };
-  const pick = (key: string) => {
-    const f = FIELDS.find((x) => x.key === key)!;
-    const options = 'options' in f ? f.options : [], label = f.label;
-    const s = h('select', { onchange: () => setSetting(key, s.value) }, ...options.map(([value, t]) => h('option', { value }, t)));
-    s.value = String(app.settings[key]);
-    return h('label', { className: 'row' }, h('span', { className: 'lab' }, label), s);
-  };
-  const options = h('fieldset', { className: 'options' }, gain('voiceGain', 'Voice', 300), gain('originalGain', 'Original sound', 100),
-    pick('wavDepth'), pick('aacKbps'),
-    cams.length ? h('label', { className: 'row' }, withCam, 'Add my webcam picture to videos') : null);
+  const options = h('div', { className: 'options' }, gain('voiceGain', 'Voice', 300), gain('originalGain', 'Original sound', 100),
+    settingSelect('wavDepth'), settingSelect('aacKbps'),
+    cams.length ? h('label', { className: 'row' }, withCam, 'Add my camera picture to videos') : null);
+
+  const list = h('fieldset', {}, usual, h('details', { open: chosen().some((i) => !USUAL.includes(i.id)) }, h('summary', {}, 'More formats and sound options'), rest, options));
 
   const bar = h('progress', { max: 1, value: 0, hidden: true, 'aria-label': 'Export progress' });
   const status = h('p', { role: 'status' });
@@ -107,7 +109,7 @@ export function exportDialog(base: string, bubble: () => Bubble, title = 'Export
     } catch (e) { if ((e as Error).name === 'AbortError') return; }
     running = new AbortController();
     const { signal } = running;
-    list.disabled = options.disabled = true; bar.hidden = false; go.textContent = 'Stop export';
+    list.disabled = true; bar.hidden = false; go.textContent = 'Stop export';
     let saved = 0;
     const failed: string[] = [];
     for (const [i, f] of files.entries()) {
@@ -131,12 +133,12 @@ export function exportDialog(base: string, bubble: () => Bubble, title = 'Export
       }
     }
     status.textContent = [signal.aborted ? `Export stopped. ${saved} of ${files.length} files saved.` : saved ? `${saved} ${saved === 1 ? 'file' : 'files'} saved.` : '', ...failed].filter(Boolean).join(' ');
-    running = null; list.disabled = options.disabled = false; bar.hidden = true; refresh();
+    running = null; list.disabled = false; bar.hidden = true; refresh();
   };
   refresh();
   const d = dialog(title, [
     !voice ? h('p', { className: 'fast' }, 'Record something first to export video or audio.') : missing ? h('p', { className: 'fast' }, `${missing} of ${app.captions.length} lines have no recording and will be silent.`) : null,
-    list, options, bar, status, h('div', { className: 'row end' }, h('button', { onclick: () => d.close() }, 'Close'), go),
+    list, bar, status, h('div', { className: 'row end' }, h('button', { onclick: () => d.close() }, 'Close'), go),
   ], () => running?.abort());
   d.classList.add('wide');
 }

@@ -6,15 +6,16 @@ import {
 import type { Caption } from './captions';
 import { type Depth, encodePcm, safeName, wavBlob, zip } from './files';
 import { Resampler } from './resample';
-import { type Choices, mixVoice, type Segment, slots, type Take } from './voice';
+import { camTime, type Choices, mixVoice, type Segment, slots, type Take } from './voice';
 
 export interface Bubble { shape: string; size: number; x: number; y: number; mirror: boolean; border: number; borderColor: string }
 export interface Job {
   video: Blob; duration: number; segs: Segment[]; takes: Map<string, Take>;
   voiceGain: number; originalGain: number; sync: number; kbps: number;
-  progress: (f: number) => void; signal: AbortSignal;
+  progress: (f: number) => void; signal: AbortSignal; writable?: WritableStream<StreamTargetChunk>;
 }
-export interface Mp4Job extends Job { bubble: Bubble | null; writable?: WritableStream<StreamTargetChunk> }
+export interface Mp4Job extends Job { bubble: Bubble | null }
+export interface FaceJob extends Job { mirror: boolean }
 
 /** Reads the original sound in order, at any output rate, as stereo or mono. */
 class OriginalSound {
@@ -87,6 +88,39 @@ class CamFrames {
     return this.cur;
   }
   close() { this.cur?.close(); this.ahead?.close(); void this.it.return(); }
+}
+
+/** The camera picture that belongs to each moment, taken from whichever take is in use there. Calls have to move forwards. */
+class Camera {
+  private sinks = new Map<string, VideoSampleSink | null>();
+  private inputs: Input[] = [];
+  private frames: CamFrames | null = null;
+  private seg: Segment | undefined;
+  constructor(private job: Job) {}
+  private async sink(take: Take) {
+    let sink = this.sinks.get(take.id);
+    if (sink === undefined) {
+      const input = new Input({ source: new BlobSource(take.cam!), formats: ALL_FORMATS });
+      this.inputs.push(input);
+      const track = await input.getPrimaryVideoTrack();
+      sink = track && (await track.canDecode()) ? new VideoSampleSink(track) : null;
+      this.sinks.set(take.id, sink);
+    }
+    return sink;
+  }
+  async at(t: number): Promise<VideoSample | null> {
+    const seg = this.job.segs.find((x) => x.from <= t && t < x.to);
+    if (seg !== this.seg) { this.frames?.close(); this.frames = null; this.seg = seg; }
+    const take = seg && this.job.takes.get(seg.takeId), at = camTime(take, t, this.job.sync);
+    if (at === null) return null;
+    if (!this.frames) {
+      const sink = await this.sink(take!);
+      if (!sink) return null;
+      this.frames = new CamFrames(sink, at);
+    }
+    return this.frames.at(at);
+  }
+  close() { this.frames?.close(); this.inputs.forEach((i) => i.dispose()); }
 }
 
 /** Bubble placement inside a W by H picture; shared with the on-screen preview. */
@@ -189,20 +223,50 @@ export async function exportAudio(job: Job, type: 'wav' | 'm4a', depth: Depth): 
   } finally { input?.dispose(); }
 }
 
-/** Repackages a camera recording as a standard MP4. The picture is re-encoded because many editors reject avc3 and WebM. */
-export async function exportCamera(cam: Blob, job: Pick<Job, 'progress' | 'signal'>): Promise<Blob> {
+/** An MP4 that goes straight to disk when the browser allows it, so its size is not limited by memory. */
+function openMp4(writable: Job['writable']) {
+  const target = writable ? new StreamTarget(writable, { chunked: true }) : new BufferTarget();
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: writable ? false : 'in-memory' }), target });
+  return { output, result: () => (target instanceof BufferTarget ? new Blob([target.buffer!], { type: 'video/mp4' }) : null) };
+}
+
+async function openClip<T>(cam: Blob, use: (track: InputVideoTrack, input: Input) => Promise<T>): Promise<T> {
   const input = new Input({ source: new BlobSource(cam), formats: ALL_FORMATS });
   try {
-    const target = new BufferTarget();
-    const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target });
-    const c = await Conversion.init({ input, output, video: { codec: 'avc', forceTranscode: true, bitrate: 8_000_000 }, audio: { codec: 'aac' } });
+    const track = await input.getPrimaryVideoTrack();
+    if (!track || !(await track.canDecode())) throw new Error('This browser cannot read the camera recording.');
+    return await use(track, input);
+  } finally { input.dispose(); }
+}
+
+/** The largest size, frame rate and data rate among some camera recordings. */
+export async function clipInfo(cams: Blob[]) {
+  const all = { width: 0, height: 0, rate: 0, bits: 0 };
+  for (const cam of cams) await openClip(cam, async (track) => {
+    const w = await track.getDisplayWidth(), h = await track.getDisplayHeight(), s = await track.computePacketStats(300);
+    if (w * h > all.width * all.height) { all.width = w; all.height = h; }
+    all.rate = Math.max(all.rate, s.averagePacketRate); all.bits = Math.max(all.bits, s.averageBitrate);
+  });
+  return all;
+}
+/** Encoding a second time needs some room above the recording's own rate, or detail is lost. */
+const copyBits = (bits: number) => Math.round(Math.min(200e6, Math.max(8e6, bits * 1.4)));
+/** Cameras drift around their frame rate. This is the standard one they mean. */
+export const standardRate = (r: number) => (r > 55 ? 60 : r > 40 ? 50 : r > 26 || r < 23 ? 30 : r > 24.5 ? 25 : 24);
+
+/** Repackages a camera recording as a standard MP4. The picture is re-encoded because many editors reject avc3 and WebM. */
+export async function exportCamera(cam: Blob, job: Pick<Job, 'progress' | 'signal' | 'writable'>): Promise<Blob | null> {
+  const { bits } = await clipInfo([cam]);
+  return openClip(cam, async (_, input) => {
+    const { output, result } = openMp4(job.writable);
+    const c = await Conversion.init({ input, output, video: { codec: 'avc', forceTranscode: true, bitrate: copyBits(bits) }, audio: { codec: 'aac' } });
     if (!c.isValid || c.discardedTracks.length) throw new Error('This browser cannot turn the camera recording into an MP4.');
     c.onProgress = job.progress;
     const stop = () => void c.cancel();
     job.signal.addEventListener('abort', stop);
     try { await c.execute(); } finally { job.signal.removeEventListener('abort', stop); }
-    return new Blob([target.buffer!], { type: 'video/mp4' });
-  } finally { input.dispose(); }
+    return result();
+  });
 }
 
 /** One file per recorded line, cut where the line's own time begins and ends. */
@@ -227,102 +291,124 @@ export async function exportLines(job: Job, captions: Caption[], choices: Choice
   return zip(files);
 }
 
-export async function exportMp4(job: Mp4Job): Promise<Blob | null> {
-  const input = new Input({ source: new BlobSource(job.video), formats: ALL_FORMATS });
-  const vTrack = await input.getPrimaryVideoTrack();
-  if (!vTrack) throw new Error('This file has no picture that can be exported.');
-  const aTrack = await input.getPrimaryAudioTrack();
-  const bubble = job.bubble && job.segs.some((s) => job.takes.get(s.takeId)?.cam) ? job.bubble : null;
-
-  // Without a webcam picture the original video is copied as it is: fast, and with no quality loss.
-  const codec = await vTrack.getCodec();
-  const first = await vTrack.getFirstTimestamp();
-  const copy = !bubble && (codec === 'avc' || codec === 'hevc') && first >= 0;
-  const target = job.writable ? new StreamTarget(job.writable, { chunked: true }) : new BufferTarget();
-  const output = new Output({ format: new Mp4OutputFormat({ fastStart: job.writable ? false : 'in-memory' }), target });
-  const stop = () => job.signal.throwIfAborted();
-
-  let addVideo: () => Promise<void>;
-  if (copy) {
-    const src = new EncodedVideoPacketSource(codec);
-    output.addVideoTrack(src, { rotation: await vTrack.getRotation() });
-    addVideo = async () => {
-      const decoderConfig = (await vTrack.getDecoderConfig()) ?? undefined;
-      for await (const p of new EncodedPacketSink(vTrack).packets()) {
-        stop();
-        await src.add(p, { decoderConfig });
-        job.progress(p.timestamp / job.duration);
-      }
-      src.close();
-    };
-  } else {
-    addVideo = await encodeVideo(vTrack, output, bubble, job, stop);
-  }
-
-  const sound = await openSound(aTrack, job);
-  const addAudio = await encodeSound(output, sound, job, () => {});
-
+/** Writes one MP4 from a picture and the mixed sound. */
+async function writeMp4(job: Job, original: InputAudioTrack | null, picture: (output: Output) => Promise<() => Promise<void>>): Promise<Blob | null> {
+  const { output, result } = openMp4(job.writable);
+  const addVideo = await picture(output);
+  const addAudio = await encodeSound(output, await openSound(original, job), job, () => {});
   try {
     await output.start();
     await Promise.all([addVideo(), addAudio()]);
-    stop();
+    job.signal.throwIfAborted();
     await output.finalize();
   } catch (e) {
     if (output.state !== 'finalized') await output.cancel().catch(() => {});
     throw e;
-  } finally { input.dispose(); }
-  return target instanceof BufferTarget ? new Blob([target.buffer!], { type: 'video/mp4' }) : null;
+  }
+  return result();
 }
 
-async function encodeVideo(track: InputVideoTrack, output: Output, bubble: Bubble | null, job: Mp4Job, stop: () => void) {
-  if (!(await track.canDecode())) throw new Error('This browser cannot decode this video, so it cannot make an MP4 from it. You can still export the voice.');
+export async function exportMp4(job: Mp4Job): Promise<Blob | null> {
+  const input = new Input({ source: new BlobSource(job.video), formats: ALL_FORMATS });
+  try {
+    const vTrack = await input.getPrimaryVideoTrack();
+    if (!vTrack) throw new Error('This file has no picture that can be exported.');
+    const bubble = job.bubble && job.segs.some((s) => job.takes.get(s.takeId)?.cam) ? job.bubble : null;
+
+    // Without a camera picture the original video is copied as it is: fast, and with no quality loss.
+    const codec = await vTrack.getCodec();
+    const first = await vTrack.getFirstTimestamp();
+    const copy = !bubble && (codec === 'avc' || codec === 'hevc') && first >= 0;
+    return await writeMp4(job, await input.getPrimaryAudioTrack(), async (output) => {
+      if (!copy) return encodeVideo(vTrack, output, bubble, job);
+      const src = new EncodedVideoPacketSource(codec);
+      output.addVideoTrack(src, { rotation: await vTrack.getRotation() });
+      return async () => {
+        const decoderConfig = (await vTrack.getDecoderConfig()) ?? undefined;
+        for await (const p of new EncodedPacketSink(vTrack).packets()) {
+          job.signal.throwIfAborted();
+          await src.add(p, { decoderConfig });
+          job.progress(p.timestamp / job.duration);
+        }
+        src.close();
+      };
+    });
+  } finally { input.dispose(); }
+}
+
+/** Something to draw the frames on, and the track they end up in. */
+async function openCanvas(output: Output, width: number, height: number, bitrate: number | typeof QUALITY_HIGH = QUALITY_HIGH) {
   const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
-  const W = even(await track.getDisplayWidth()), H = even(await track.getDisplayHeight());
+  const W = even(width), H = even(height);
   const codec = await getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9', 'av1'], { width: W, height: H });
   if (!codec) throw new Error('This browser cannot encode video at this size.');
   const canvas = new OffscreenCanvas(W, H);
   const g = canvas.getContext('2d', { alpha: false })!;
-  const src = new CanvasSource(canvas, { codec, bitrate: QUALITY_HIGH, keyFrameInterval: 2 });
+  const src = new CanvasSource(canvas, { codec, bitrate, keyFrameInterval: 2 });
   output.addVideoTrack(src);
+  return { W, H, g, src };
+}
+
+async function encodeVideo(track: InputVideoTrack, output: Output, bubble: Bubble | null, job: Job) {
+  if (!(await track.canDecode())) throw new Error('This browser cannot decode this video, so it cannot make an MP4 from it. You can still export the voice.');
+  const { W, H, g, src } = await openCanvas(output, await track.getDisplayWidth(), await track.getDisplayHeight());
   return async () => {
-    const cams = new Map<string, { sink: VideoSampleSink; input: Input }>();
-    let frames: CamFrames | null = null;
-    let seg: Segment | undefined;
+    const camera = new Camera(job);
     try {
       for await (const s of new VideoSampleSink(track).samples()) {
         try {
-          stop();
+          job.signal.throwIfAborted();
           const t = Math.max(0, s.timestamp);
           s.draw(g, 0, 0, W, H);
-          if (bubble) {
-            const now = job.segs.find((x) => x.from <= t && t < x.to);
-            const take = now && job.takes.get(now.takeId);
-            if (now !== seg) {
-              frames?.close(); frames = null; seg = now;
-              if (take?.cam) {
-                if (!cams.has(take.id)) {
-                  const input = new Input({ source: new BlobSource(take.cam), formats: ALL_FORMATS });
-                  const ct = await input.getPrimaryVideoTrack();
-                  if (ct && (await ct.canDecode())) cams.set(take.id, { sink: new VideoSampleSink(ct), input });
-                  else input.dispose();
-                }
-                const cam = cams.get(take.id);
-                if (cam) frames = new CamFrames(cam.sink, t - take.camStart! - job.sync);
-              }
-            }
-            if (frames && take && t <= take.start + take.pcm.length / take.rate + job.sync) {
-              const f = await frames.at(t - take.camStart! - job.sync);
-              if (f) drawBubble(g, f, bubble, W, H);
-            }
-          }
+          const face = bubble && (await camera.at(t));
+          if (face) drawBubble(g, face, bubble, W, H);
           await src.add(t, s.duration || 1 / 30);
           job.progress(t / job.duration);
         } finally { s.close(); }
       }
-    } finally {
-      frames?.close();
-      cams.forEach((c) => c.input.dispose());
-    }
+    } finally { camera.close(); }
     src.close();
   };
 }
+
+/** The camera clips in use as one full-size video. It is as long as the main video, so the two line up from the start. */
+export async function exportFace(job: FaceJob): Promise<Blob | null> {
+  const used = [...new Set(job.segs.map((s) => job.takes.get(s.takeId)?.cam))].filter((c) => !!c);
+  if (!used.length) throw new Error('No camera recording is in use.');
+  const { width, height, rate, bits } = await clipInfo(used), fps = standardRate(rate);
+  return writeMp4(job, null, async (output) => {
+    const { W, H, g, src } = await openCanvas(output, width, height, copyBits(bits));
+    return async () => {
+      const camera = new Camera(job), total = Math.max(1, Math.round(job.duration * fps));
+      try {
+        for (let i = 0; i < total; i++) {
+          job.signal.throwIfAborted();
+          const t = i / fps, s = await camera.at(t);
+          g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+          if (s) {
+            // A take from another camera can have a different shape. It is fitted in whole.
+            const k = Math.min(W / s.displayWidth, H / s.displayHeight), w = s.displayWidth * k, h = s.displayHeight * k;
+            g.save(); g.translate(W / 2, H / 2);
+            if (job.mirror) g.scale(-1, 1);
+            s.draw(g, -w / 2, -h / 2, w, h);
+            g.restore();
+          }
+          await src.add(t, 1 / fps);
+          job.progress(t / job.duration);
+        }
+      } finally { camera.close(); }
+      src.close();
+    };
+  });
+}
+
+/** A small picture from a camera recording, as an image address. */
+export const facePicture = (cam: Blob, at: number) => openClip(cam, async (track) => {
+  const s = await new VideoSampleSink(track).getSample(at);
+  if (!s) return '';
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = Math.round((256 * s.displayHeight) / s.displayWidth);
+  s.draw(c.getContext('2d')!, 0, 0, c.width, c.height);
+  s.close();
+  return c.toDataURL('image/webp', 0.8);
+});

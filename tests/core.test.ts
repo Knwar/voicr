@@ -1,12 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { captionAt, formatTime, parseCaptions, parseTime, splitScript, spreadLines, toSrt, toVtt } from '../src/captions';
-import { assignTake, mixVoice, segments, slots, WHOLE, type Take } from '../src/voice';
+import { assignTake, camTime, hearRange, lineRange, mixVoice, segments, shortList, slots, theRest, WHOLE, type Take } from '../src/voice';
+import { standardRate } from '../src/export';
 import { encodePcm, safeName, wavBlob, zip, type Depth } from '../src/files';
 import { contrast, DEFAULTS, resolve, sanitize, THEMES, withValue } from '../src/settings';
 
 const cap = (id: string, start: number, end: number) => ({ id, start, end, text: id });
 const take = (id: string, start: number, secs: number, value = 16384, lineId?: string): Take =>
   ({ id, n: 1, start, rate: 48000, pcm: new Int16Array(secs * 48000).fill(value), lineId });
+
+describe('camera', () => {
+  it('finds the standard frame rate behind an uneven one', () => {
+    expect([59.9, 50.2, 29.97, 30.4, 25.1, 23.98, 14.6].map(standardRate)).toEqual([60, 50, 30, 30, 25, 24, 30]);
+  });
+  it('has a picture only while its take runs, and moves with the voice sync', () => {
+    const t = { ...take('a', 10, 5), cam: new Blob(), camStart: 10.2 };
+    expect(camTime(t, 12)).toBeCloseTo(1.8); expect(camTime(t, 12, 0.3)).toBeCloseTo(1.5);
+    expect(camTime(t, 10)).toBe(0); expect(camTime(t, 8)).toBeNull(); expect(camTime(t, 15.1)).toBeNull();
+    expect(camTime(take('b', 10, 5), 12)).toBeNull(); expect(camTime(undefined, 12)).toBeNull();
+  });
+});
 
 describe('captions', () => {
   it('reads SRT with CRLF, BOM, tags and multi-line text', () => {
@@ -58,6 +71,21 @@ describe('takes', () => {
     mixVoice([out], 0, 48000, segs, new Map(takes.map((t) => [t.id, t])));
     const at = (t: number) => out[Math.round(t * 48000)];
     expect(at(1.5)).toBeCloseTo(0.25); expect(at(3)).toBeCloseTo(0.5); expect(at(4.5)).toBeCloseTo(0.25);
+  });
+  it('plays a take for its own line only', () => {
+    expect(lineRange(caps, 'a', 6)).toEqual({ from: 0.5, to: 2.5 });
+    expect(hearRange(caps, 'a', 6, take('p', 1, 5))).toEqual({ from: 1, to: 2.5 });
+    expect(hearRange(caps, 'a', 6, take('p', 4, 1))).toBeNull();
+    expect(lineRange([], WHOLE, 6)).toEqual({ from: 0, to: 6 });
+    expect(lineRange([cap('late', 8, 9)], 'late', 6)).toBeNull();
+  });
+  it('keeps the list short and cleans up safely', () => {
+    const t = ['1', '2', '3', '4', '5'].map((id) => take(id, 0, 1));
+    const ids = (x: Take[]) => x.map((y) => y.id).join('');
+    expect(ids(shortList(t.slice(0, 3), '1'))).toBe('123');
+    expect([ids(shortList(t, '2')), ids(shortList(t, '5')), ids(shortList(t))]).toEqual(['25', '54', '54']);
+    const r = theRest(t, 'a', { a: '2', b: '3' }, ['4']);
+    expect([ids(r.gone), r.kept, r.elsewhere]).toEqual(['15', 2, 1]);
   });
   it('is identical whether mixed whole or in pieces', () => {
     const t = take('p', 0.3, 2); t.pcm.forEach((_, i) => (t.pcm[i] = Math.sin(i / 20) * 20000));

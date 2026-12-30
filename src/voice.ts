@@ -26,6 +26,14 @@ export interface Segment { takeId: string; from: number; to: number }
 
 export const takeEnd = (t: Take) => t.start + t.pcm.length / t.rate;
 
+/** Where a take's camera recording is at a moment of the video, or null when it has no picture for that moment. */
+export function camTime(take: Take | undefined, time: number, sync = 0): number | null {
+  if (!take?.cam || time > takeEnd(take) + sync) return null;
+  const at = time - take.camStart! - sync;
+  // The camera starts a moment after the voice, so its first picture fills that small gap.
+  return at < -0.5 ? null : Math.max(0, at);
+}
+
 /** Each line owns the time around it, up to halfway into the gap on each side. */
 export function slots(captions: Caption[], duration: number): Slot[] {
   if (!captions.length) return [{ id: WHOLE, from: 0, to: duration }];
@@ -46,6 +54,43 @@ function coverage(take: Take, from: number, to: number): number {
 
 export const takesFor = (takes: Take[], c: Caption) =>
   takes.filter((t) => (t.lineId ? t.lineId === c.id : coverage(t, c.start, c.end) > 0.3));
+
+export const lineTakes = (takes: Take[], captions: Caption[], line: string): Take[] => {
+  const c = captions.find((x) => x.id === line);
+  return c ? takesFor(takes, c) : takes.filter((t) => !t.lineId);
+};
+
+/** The stretch of video a line is judged by: its slot, without sitting through long gaps around it. */
+export function lineRange(captions: Caption[], line: string, duration: number): { from: number; to: number } | null {
+  const c = captions.find((x) => x.id === line);
+  if (!c) return line === WHOLE && duration > 0 ? { from: 0, to: duration } : null;
+  const s = slots(captions, duration).find((x) => x.id === line)!;
+  const from = Math.max(s.from, c.start - 0.5), to = Math.min(s.to, c.end + 1.5, duration);
+  return to > from ? { from, to } : null;
+}
+/** The part of that stretch where this take has sound. */
+export function hearRange(captions: Caption[], line: string, duration: number, t: Take, sync = 0) {
+  const r = lineRange(captions, line, duration);
+  if (!r) return null;
+  const from = Math.max(r.from, t.start + sync), to = Math.min(r.to, takeEnd(t) + sync);
+  return to > from ? { from, to } : null;
+}
+
+/** Up to three takes are all shown. With more, only the one in use and the newest other one. */
+export function shortList(takes: Take[], used?: string): Take[] {
+  if (takes.length <= 3) return takes;
+  const newest = [...takes].reverse(), first = newest.find((t) => t.id === used) ?? newest[0];
+  return [first, newest.find((t) => t !== first)!];
+}
+
+/** What "Delete the rest" removes: never the take in use, a starred one, or one that another line uses. */
+export function theRest(takes: Take[], line: string, choices: Choices, stars: string[]) {
+  const chosen = new Set(Object.values(choices));
+  const mine = (t: Take) => choices[line] === t.id || stars.includes(t.id);
+  const gone = takes.filter((t) => !mine(t) && !chosen.has(t.id));
+  const kept = takes.filter(mine).length;
+  return { gone, kept, elsewhere: takes.length - gone.length - kept };
+}
 
 /** Which lines a new recording should become the chosen take for. */
 export function assignTake(take: Take, captions: Caption[], choices: Choices): Choices {
@@ -109,8 +154,11 @@ export function joinChunks(chunks: Float32Array[]): Float32Array<ArrayBuffer> {
   return out;
 }
 
-/** Peak levels at 100 per second, for drawing. */
+const drawn = new WeakMap<Take, Float32Array>();
+/** Peak levels at 100 per second, for drawing. Worked out once per take. */
 export function peaks(take: Take): Float32Array {
+  const known = drawn.get(take);
+  if (known) return known;
   const step = take.rate / 100;
   const scale = scaleOf(take);
   const out = new Float32Array(Math.ceil(take.pcm.length / step));
@@ -119,6 +167,7 @@ export function peaks(take: Take): Float32Array {
     const v = Math.abs(take.pcm[i]) * scale;
     if (v > out[k]) out[k] = v;
   }
+  drawn.set(take, out);
   return out;
 }
 

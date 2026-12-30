@@ -1,4 +1,4 @@
-import { app, currentSegments, num, syncSeconds, takeMap } from './project';
+import { app, heardSegments, num, syncSeconds, takeMap } from './project';
 import { mixVoice, type Segment, type Take } from './voice';
 
 let ctx: AudioContext | undefined;
@@ -26,7 +26,7 @@ export class VoicePlayer {
   start() {
     this.stop();
     if (this.video.paused || app.mode === 'recording' || app.mode === 'countdown') return;
-    this.segs = currentSegments();
+    this.segs = heardSegments();
     this.takes = takeMap();
     if (!this.segs.length) return;
     this.anchor = this.now();

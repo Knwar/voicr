@@ -290,6 +290,12 @@ try {
     const [w] = await Promise.all([context.waitForEvent('page'), page.getByRole('button', { name: 'Float script' }).click()]);
     await page.waitForTimeout(600); await w.screenshot({ path: out + '4-float.png' }).catch(() => {});
     check('script floats', (await w.locator('.tele-text p').count()) === 25 && await w.getByRole('button', { name: 'Start' }).isVisible());
+    check('its button never covers the script', await w.evaluate(() => { const a = document.querySelector('.tele-scroll').getBoundingClientRect(), b = document.querySelector('.tele-mini').getBoundingClientRect(); return a.height > 60 && b.height > 20 && a.bottom <= b.top + 0.5 && b.bottom <= innerHeight + 0.5; }));
+    const look = () => w.evaluate(() => { const g = document.querySelector('.tele-guide').getBoundingClientRect(), all = [...document.querySelectorAll('.tele-text span')], mid = (s) => { const r = s.getBoundingClientRect(); return (r.top + r.bottom) / 2; }; return { size: parseFloat(getComputedStyle(document.querySelector('.tele-text')).fontSize), off: Math.min(...all.map((s) => Math.abs(mid(s) - g.top))), done: document.querySelectorAll('.tele-text .done').length }; });
+    const usual = await look();
+    for (let i = 0; i < 4; i++) await w.getByRole('button', { name: 'Larger text' }).click(); await page.waitForTimeout(900); const bigger = await look();
+    await w.getByRole('button', { name: 'Smaller text' }).click(); await page.waitForTimeout(900); const smaller = await look();
+    check('text size changes from the floating window, and the place is kept', bigger.size === usual.size + 8 && smaller.size === usual.size + 6 && smaller.done === usual.done && bigger.off < 40, JSON.stringify([usual, bigger, smaller]));
     const y0 = await w.evaluate(() => document.querySelector('.tele-scroll').scrollTop); await w.mouse.move(120, 120); await w.mouse.wheel(0, 200); await page.waitForTimeout(1200);
     check('wheel works in the floating window', (await w.evaluate(() => document.querySelector('.tele-scroll').scrollTop)) > y0 + 80, `from ${y0}`);
     await page.getByRole('button', { name: 'Bring it back' }).click(); await page.waitForTimeout(500);

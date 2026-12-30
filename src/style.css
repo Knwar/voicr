@@ -239,8 +239,11 @@ dialog form { display: flex; flex-direction: column; gap: var(--gap); }
 .no-mark .tele-guide { display: none; }
 .tele-count { position: absolute; inset: 0; display: grid; place-items: center; font: 700 min(30vh, 220px)/1 var(--cap-font); color: var(--cue); pointer-events: none; }
 .tele-state { color: var(--muted); }
-.tele-mini { display: none; position: absolute; right: 10px; bottom: 10px; align-items: center; gap: 8px; }
-.tele-mini .tele-state:not(:empty) { background: var(--surface); padding: 4px 10px; border-radius: var(--radius); }
+.tele-mini { display: none; align-items: center; gap: 8px; padding: 5px 10px; background: var(--surface); }
+.tele-mini .tele-state { margin-inline-end: auto; }
+/* The button sits below the script, so it never covers the words. */
+.float .tele-view { display: flex; flex-direction: column; }
+.float .tele-flip { position: relative; inset: auto; flex: 1; min-height: 0; }
 .float .tele-mini { display: flex; font: 400 var(--ui-size)/1.45 var(--ui-font); }
 .reading .tele { position: fixed; inset: 0; z-index: 5; background: var(--bg); }
 

@@ -3,7 +3,7 @@ import { confirmBox, dialog, h, pickFile, toast } from './dom';
 import { advance, type Word, words } from './follow';
 import { canListen, installPack, languages, Listener } from './listen';
 import { isCaptions } from './media';
-import { app, num, on, saveScript, setSetting } from './project';
+import { app, nudge, num, on, saveScript, setSetting } from './project';
 import type { Recorder } from './recorder';
 import { FIELDS, TELE_MODES } from './settings';
 import { keyLabel } from './settings-panel';
@@ -62,7 +62,9 @@ export function teleprompter({ rec, startMic, micSelect, float, reading }: Deps)
   const flip = h('div', { className: 'tele-flip' }, scroller, h('div', { className: 'tele-guide' }));
   const mini = h('button', { className: 'primary', onclick: () => toggle() });
   const miniState = h('span', { className: 'tele-state' });
-  const view = h('div', { className: 'tele-view' }, flip, counter, h('div', { className: 'tele-mini' }, miniState, mini));
+  const sizer = (name: string, label: string, by: number) => h('button', { title: name, 'aria-label': name, onclick: () => nudge('capSize', by) }, label);
+  const view = h('div', { className: 'tele-view' }, flip, counter,
+    h('div', { className: 'tele-mini' }, miniState, sizer('Smaller text', 'A−', -2), sizer('Larger text', 'A+', 2), mini));
   const away = h('div', { className: 'empty', hidden: true }, h('p', {}, 'The script is in the floating window.'), h('button', { onclick: float }, 'Bring it back'));
 
   const go = h('button', { className: 'primary', onclick: () => toggle() });
